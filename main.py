@@ -1,20 +1,36 @@
 from langchain_ollama import OllamaEmbeddings, OllamaLLM
 from langchain_chroma import Chroma
+from langchain_community.document_loaders import PyPDFLoader, TextLoader, Docx2txtLoader, DirectoryLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+import os
 
-# Stable CPU-safe embedding model
 embedder = OllamaEmbeddings(model="mxbai-embed-large")
 
-db = Chroma(collection_name="docs", embedding_function=embedder)
+db = Chroma(collection_name="docs", embedding_function=embedder, persist_directory="./chroma_db")
 
-docs = [
-    "Ollama is a local LLM runner.",
-    "RAG stands for Retrieval-Augmented Generation.",
-]
-db.add_texts(docs)
+def document_load(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        loader = PyPDFLoader(path)
+    elif ext == ".txt" or ext == ".md":
+        loader = TextLoader(path, encoding="utf-8")
+    elif ext == ".docx":
+        loader = Docx2txtLoader(path)
+    else:
+        raise ValueError(f"Unsupported file type: {ext}")
+    return loader.load()
+
+def add_doc(path, chunk_size=1000, chunk_overlap=200):
+    raw_doc = document_load(path)
+    splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+    chunks = splitter.split_documents(raw_doc)
+    db.add_documents(chunks)
+    print(f"Added {len(chunks)} chunks from {path} to the database.")
 
 llm = OllamaLLM(model="llama3")
 
-print("RAG query tool — type your question, or 'exit' to quit.\n")
+print("Dagda - RAG query tool\n")
+print("Commands: 'add <filepath> to ingest a document, 'exit' to quit.\n")
 
 while True:
     query = input("Question: ").strip()
@@ -24,6 +40,14 @@ while True:
         break
 
     if not query:
+        continue
+    
+    if query.lower().startswith("add "):
+        filepath = query[4:].strip()
+        try:
+            add_doc(filepath)
+        except Exception as e:
+            print(f"Error adding document: {e}")
         continue
 
     results = db.similarity_search(query, k=2)
