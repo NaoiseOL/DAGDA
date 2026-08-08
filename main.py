@@ -49,7 +49,7 @@ def get_relevant_context(query, k=2):
 def build_messages(history, context, question):
     messages = [
         SystemMessage(content=(
-            "You are a helpful assistant. You have access to conversation history "
+            "You are a helpful assistant named Dagda. You have access to conversation history "
             "(previous turns) and, optionally, excerpts from the user's documents. "
             "Use the conversation history to answer follow-up questions about what "
             "was said earlier. Use document excerpts only when they are relevant to "
@@ -71,7 +71,15 @@ def build_messages(history, context, question):
 
 
 
-llm = ChatOllama(model="llama3.2:3b", num_ctx=4096, keep_alive="30m")
+llm = ChatOllama(
+    model="phi:2.7b",
+    num_ctx=2048,
+    keep_alive="30m",
+    temperature=0.2,          
+    top_k=20,                 
+    top_p=0.7,                
+    num_predict=256, 
+)
 
 print("Dagda - RAG query tool\n")
 print("Commands: 'add <filepath>' to ingest a document, 'reset' to clear history, 'exit' to quit.\n")
