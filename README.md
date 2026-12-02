@@ -1,4 +1,4 @@
-# DAGDA
+# DAGDA WIP
 
 **DAGDA** is a locally running, document-aware AI assistant powered by open-source language models. It combines conversational memory with Retrieval-Augmented Generation (RAG), allowing users to ask questions about their own documents while maintaining context across conversations.
 
