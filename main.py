@@ -3,7 +3,9 @@ from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langchain_chroma import Chroma
 from langchain_community.document_loaders import PyPDFLoader, TextLoader, Docx2txtLoader, DirectoryLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from ddgs import DDGS
 import os
+import re
 
 embedder = OllamaEmbeddings(model="mxbai-embed-large")
 
@@ -12,8 +14,15 @@ db = Chroma(collection_name="docs", embedding_function=embedder, persist_directo
 #No of previous chats remembered
 MAX_HISTORY_TURNS = 5
 
-#Relevance score threshold
-RELEVANCE_DISTANCE_THRESHOLD = 1.0
+#Relevance score threshold (distance: lower = more relevant)
+RELEVANCE_DISTANCE_THRESHOLD = 0.6
+
+#Web search settings
+MAX_WEB_RESULTS = 3
+MAX_SNIPPET_CHARS = 500   # keeps you inside num_ctx=3072
+
+#Print similarity scores for each query (useful while tuning the threshold)
+DEBUG_SCORES = True
 
 
 def document_load(path):
@@ -39,6 +48,10 @@ def add_doc(path, chunk_size=1000, chunk_overlap=200):
 
 def get_relevant_context(query, k=2):
     results = db.similarity_search_with_score(query, k=k)
+
+    if DEBUG_SCORES:
+        print(f"(doc scores: {[round(score, 2) for _, score in results]})")
+
     relevant = [doc for doc, score in results if score <= RELEVANCE_DISTANCE_THRESHOLD]
 
     if not relevant:
@@ -46,14 +59,31 @@ def get_relevant_context(query, k=2):
     return "\n".join(d.page_content for d in relevant)
 
 
-def build_messages(history, context, question):
+def web_search(query, max_results=MAX_WEB_RESULTS):
+    try:
+        results = DDGS().text(query, max_results=max_results)
+    except Exception as e:
+        print(f"(web search failed: {e})")
+        return ""
+
+    if not results:
+        return ""
+
+    return "\n\n".join(
+        f"[{i}] {r['title']} ({r['href']})\n{r['body'][:MAX_SNIPPET_CHARS]}"
+        for i, r in enumerate(results, 1)
+    )
+
+
+def build_messages(history, context, web_context, question):
     messages = [
         SystemMessage(content=(
-            "You are a helpful assistant named Dagda. You have access to conversation history "
-            "(previous turns) and, optionally, excerpts from the user's documents. "
-            "Use the conversation history to answer follow-up questions about what "
-            "was said earlier. Use document excerpts only when they are relevant to "
-            "the current question."
+            "You are a helpful assistant named Dagda. You have access to conversation history, "
+            "excerpts from the user's documents, and live web search results. "
+            "When web search results are provided in the message, they are real and current: "
+            "use them to answer, and never say you cannot access the internet. "
+            "Use document excerpts or web results only when relevant to the question. "
+            "When you use web results, mention the source URL."
         ))
     ]
 
@@ -61,30 +91,38 @@ def build_messages(history, context, question):
         messages.append(HumanMessage(content=turn["question"]))
         messages.append(AIMessage(content=turn["answer"]))
 
+    parts = []
     if context:
-        user_content = f"Relevant document excerpts:\n{context}\n\nQuestion: {question}"
-    else:
-        user_content = question
+        parts.append(f"Relevant document excerpts:\n{context}")
+    if web_context:
+        parts.append(f"Web search results:\n{web_context}")
+    parts.append(f"Question: {question}")
 
-    messages.append(HumanMessage(content=user_content))
+    messages.append(HumanMessage(content="\n\n".join(parts)))
     return messages
 
 
 
 llm = ChatOllama(
-    model="phi:2.7b",
-    num_ctx=2048,
+    model="qwen3:4b-instruct",   # instruct build: no thinking output
+    num_ctx=3072,        # middle ground; 2048 if it's still sluggish
     keep_alive="30m",
-    temperature=0.2,          
-    top_k=20,                 
-    top_p=0.7,                
-    num_predict=256, 
+    temperature=0.7,
+    top_k=20,
+    top_p=0.8,
+    num_predict=512,     # shorter cap = faster worst-case replies
 )
 
 print("Dagda - RAG query tool\n")
-print("Commands: 'add <filepath>' to ingest a document, 'reset' to clear history, 'exit' to quit.\n")
+print("Commands:")
+print("  add <filepath>   ingest a document")
+print("  web <question>   force a web search for this question")
+print("  web on / web off toggle automatic web fallback")
+print("  reset            clear conversation history")
+print("  exit             quit\n")
 
 history = []
+use_web = True
 
 while True:
     query = input("Question: ").strip()
@@ -101,6 +139,11 @@ while True:
         print("Conversation history cleared.\n")
         continue
 
+    if query.lower() in ("web on", "web off"):
+        use_web = query.lower() == "web on"
+        print(f"Web search {'enabled' if use_web else 'disabled'}.\n")
+        continue
+
     if query.lower().startswith("add "):
         filepath = query[4:].strip()
         try:
@@ -109,8 +152,22 @@ while True:
             print(f"Error adding document: {e}")
         continue
 
-    context = get_relevant_context(query, k=2)
-    messages = build_messages(history, context, query)
+    force_web = False
+    if query.lower().startswith("web "):
+        query = query[4:].strip()
+        force_web = True
+        if not query:
+            continue
+
+    context = "" if force_web else get_relevant_context(query, k=2)
+
+    web_context = ""
+    if (use_web and not context) or force_web:   # go online if docs don't cover it, or if forced
+        print("(searching the web...)")
+        web_context = web_search(query)
+        print(f"(web results: {len(web_context)} chars)")
+
+    messages = build_messages(history, context, web_context, query)
 
     print("\nAnswer: ", end="", flush=True)
     answer_chunks = []
@@ -120,4 +177,5 @@ while True:
     print("\n")
 
     answer = "".join(answer_chunks)
+    answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL).strip()  # keep history clean
     history.append({"question": query, "answer": answer})
